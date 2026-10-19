@@ -5,6 +5,7 @@ const Counter = require("../models/counter.models");
 const prisma = require("../config/prisma"); // Add prisma for inventory operations
 const { syncInvoiceToBill } = require("../services/billSync.service");
 
+const { attachProductInfo } = require("../utils/attachProductInfo");
 const Transporter = require("../models/transport.models");
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -155,20 +156,27 @@ const getAllCustomerProducts = async (req, res, next) => {
 };
 
 // getCustomerProductsbyId function
-const getCustomerProductsbyId = async (req, res, next) => {
-  const id = req.params.id;
+
+const getCustomerProductsbyId = async (req, res) => {
+  const { id } = req.params;
+
   try {
-    let response = await CustomerProduct.findById(id)
+    const doc = await CustomerProduct.findById(id)
       .populate("customer")
       .populate("products.product")
-      .populate("transporter") // ✅ Added transporter populate
+      .populate("transporter")
       .exec();
 
-    if (!response) {
+    if (!doc) {
       return res
         .status(404)
         .json({ success: false, message: "CustomerProduct not found" });
     }
+
+    // Convert once, up front, so the response shape is consistent
+    // even if the inventory lookup fails.
+    const response = doc.toObject();
+    response.inventoryDetails = [];
 
     if (response.rollIds && response.rollIds.length > 0) {
       try {
@@ -176,10 +184,14 @@ const getCustomerProductsbyId = async (req, res, next) => {
           where: { rollId: { in: response.rollIds } },
         });
 
-        response = response.toObject();
-        response.inventoryDetails = inventoryItems;
+        // adds productName + hsnCode to each roll
+        response.inventoryDetails = await attachProductInfo(
+          inventoryItems,
+          response.products,
+        );
       } catch (error) {
         console.error("Error fetching inventory details:", error);
+        // leave inventoryDetails = [] so the frontend falls back to legacy products
       }
     }
 
