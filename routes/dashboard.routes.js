@@ -6,6 +6,7 @@ const Product = require("../models/product.models"); // Adjust based on your mod
 const CustProd = require("../models/cust-prod.models"); // Adjust based on your model structure
 const User = require("../models/user.models"); // Adjust based on your model structure
 const Transporter = require("../models/transport.models"); // Adjust based on your model structure
+// const Supplier = require("../models/supplier.models"); // Adjust based on your model structure
 const Bank = require("../models/bank.models"); // Adjust based on your model structure
 const prisma = require("../config/prisma");
 
@@ -20,6 +21,7 @@ router.get("/stats", async (req, res) => {
       inventoryCount,
       userCount,
       bankCount,
+      supplierCount,
     ] = await Promise.all([
       Customer.countDocuments(),
       Product.countDocuments(),
@@ -29,6 +31,7 @@ router.get("/stats", async (req, res) => {
       prisma.inventory.count(), // Prisma query for PostgreSQL
       User.countDocuments(),
       Bank.countDocuments(),
+      prisma.Supplier.count(), // Prisma query for PostgreSQL
     ]);
     // const [
     //   availableInventory,
@@ -51,6 +54,7 @@ router.get("/stats", async (req, res) => {
       totalUsers: userCount,
       totalBanks: bankCount,
       totalInventory: inventoryCount,
+      totalSuppliers: supplierCount,
       // availableInventory,
       // reservedInventory,
       // damagedInventory,

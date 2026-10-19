@@ -23,9 +23,17 @@ model Inventory {
   invoiceNumber String?
   soldAt        DateTime?
 
+  // NEW: purchase linkage (nullable so existing rows stay valid)
+  purchaseInvoiceId     String?
+  purchaseInvoiceItemId String?
+  purchaseInvoice       PurchaseInvoice?     @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Restrict)
+  purchaseInvoiceItem   PurchaseInvoiceItem? @relation(fields: [purchaseInvoiceItemId], references: [id], onDelete: Restrict)
+
   @@index([productId])
   @@index([rollId])
   @@index([status])
+  @@index([purchaseInvoiceId])
+  @@index([purchaseInvoiceItemId])
 }
 
 model LedgerAccount {
@@ -244,7 +252,99 @@ model CreditConsumption {
   @@index([voucherId])
   @@map("credit_consumptions")
 }
+model Supplier {
+  id           String   @id @default(uuid())
+  name         String
+  gstin        String?  @unique
+  addressLine1 String?
+  addressLine2 String?
+  city         String?
+  state        String?
+  stateCode    String? // 2-digit GST state code, drives CGST+SGST vs IGST
+  pincode      String?
+  email        String?
+  phone        String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
+  purchaseInvoices PurchaseInvoice[]
+
+  @@index([name])
+  @@index([isActive])
+  @@map("suppliers")
+}
+
+model PurchaseInvoice {
+  id            String   @id @default(uuid())
+  invoiceNumber String // supplier's own invoice number
+  supplierId    String
+  invoiceDate   DateTime
+  dueDate       DateTime?
+  financialYear String
+
+  // Amounts
+  subTotal      Decimal @db.Decimal(12, 2) // sum of line items (taxable value)
+  otherCharges  Decimal @default(0) @db.Decimal(12, 2)
+  discount      Decimal @default(0) @db.Decimal(12, 2)
+  cgst          Decimal @default(0) @db.Decimal(12, 2)
+  sgst          Decimal @default(0) @db.Decimal(12, 2)
+  igst          Decimal @default(0) @db.Decimal(12, 2)
+  roundOff      Decimal @default(0) @db.Decimal(12, 2)
+  grandTotal    Decimal @db.Decimal(12, 2)
+
+  // Payment tracking (what we owe the supplier)
+  paidAmount    Decimal               @default(0) @db.Decimal(12, 2)
+  pendingAmount Decimal               @db.Decimal(12, 2)
+  paymentStatus PurchasePaymentStatus @default(UNPAID)
+
+  // Logistics
+  ewbNo         String?
+  transporterId String? // Transporter lives in Mongo, so store the id only
+  vehicleNumber String?
+  receivedAt    DateTime?
+  receiptStatus PurchaseReceiptStatus @default(PENDING)
+
+  // Misc
+  attachmentUrl String? // scanned supplier invoice
+  notes         String?
+  createdBy     String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  supplier  Supplier              @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  items     PurchaseInvoiceItem[]
+  inventory Inventory[]
+
+  @@unique([supplierId, invoiceNumber]) // same number can repeat across suppliers
+  @@index([supplierId])
+  @@index([financialYear])
+  @@index([supplierId, financialYear])
+  @@index([invoiceDate])
+  @@index([paymentStatus])
+  @@map("purchase_invoices")
+}
+
+model PurchaseInvoiceItem {
+  id                String   @id @default(uuid())
+  purchaseInvoiceId String
+  productId         String // Mongo product id, same as Inventory.productId
+  name              String
+  hsnCode           String?
+  width             Float?
+  micron            Float?
+  quantity          Decimal  @db.Decimal(12, 3) // kg
+  unitPrice         Decimal  @db.Decimal(12, 2)
+  totalPrice        Decimal  @db.Decimal(12, 2)
+  createdAt         DateTime @default(now())
+
+  purchaseInvoice PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Cascade)
+  inventory       Inventory[]
+
+  @@index([purchaseInvoiceId])
+  @@index([productId])
+  @@map("purchase_invoice_items")
+}
 enum LedgerAccountType {
   ACCOUNTS_RECEIVABLE
   BANK_CASH
@@ -295,4 +395,17 @@ enum PaymentMethod {
 enum EntryType {
   DEBIT
   CREDIT
+}
+enum PurchasePaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  OVERPAID
+}
+
+enum PurchaseReceiptStatus {
+  PENDING
+  IN_TRANSIT
+  RECEIVED
+  CANCELLED
 }
