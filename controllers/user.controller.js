@@ -8,7 +8,7 @@ const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 // Register a new user
 const registerUser = async (req, res) => {
   try {
-    const { emailid, password } = req.body;
+    const { emailid, password ,confirmPassword, name , roleCode } = req.body;
  
     // Check if the user already exists
     let user = await User.findOne({ emailid });
@@ -25,8 +25,15 @@ const registerUser = async (req, res) => {
     // Test the hash immediately after creation
     const immediateTest = await bcrypt.compare(password, hashedPassword);
     // Create a new user
-    user = new User({ emailid, password: hashedPassword });
+    user = new User({ emailid, password: hashedPassword , name , roleCode });
+    if(password !== confirmPassword){
+      return res.json({
+        success: false,
+        message: "Passwords do not match",
+      });
+    } 
     await user.save();
+  
     
     res.json({
       success: true,
@@ -87,7 +94,7 @@ const getUserById = async (req, res) => {
 // Update a user by ID (with password hashing)
 const updateUserById = async (req, res) => {
   try {
-    let { emailid, password } = req.body;
+    let { emailid, password, name, roleCode } = req.body;
     const userId = req.params.id;
 
     // Validate ObjectId
@@ -105,7 +112,7 @@ const updateUserById = async (req, res) => {
 
     const user = await User.findByIdAndUpdate(
       userId,
-      { emailid, password },
+      { emailid, password , name, roleCode },
       { new: true } // Return the updated document
     );
 
