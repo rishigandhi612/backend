@@ -53,6 +53,7 @@ const customerLedger = async (req, res) => {
       page: parseInt(page),
       limit: parseInt(limit),
       sortOrder,
+      // debug: true, // set to true for verbose logging
     });
 
     return res.json({

@@ -198,203 +198,317 @@ const getCustomerOpeningContext = async (customerId, startDate, endDate) => {
  * @param {number} [opts.limit]
  * @param {string} [opts.sortOrder]  "asc" | "desc" (default: asc)
  */
+// ─────────────────────────────────────────────────────────────────────────────
+// getCustomerLedger — corrected version
+//
+// Assumes these already exist in your codebase (unchanged):
+//   prisma, resolveDateRange, getCustomerOpeningContext,
+//   getPostedNotesForCustomer, hydrateBill, toFloat, getBalanceType
+//
+// Adjust the two "ACTIVE_*" filters below to match your schema.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BUSINESS_TZ_OFFSET_MIN = 330; // IST (UTC+5:30). Used only for same-day ordering.
+
+// Exclude cancelled/void/deleted rows. Rename fields to match your schema,
+// and make sure getCustomerOpeningContext applies the SAME filters.
+const ACTIVE_BILL_FILTER = { /*status: { not: "CANCELLED" } , deletedAt: null */ };
+const ACTIVE_VOUCHER_FILTER = { /* status: { not: "CANCELLED" } , deletedAt: null */ };
+
+const TYPE_ORDER = {
+  OPENING_BALANCE: 1,
+  INVOICE: 2,
+  DEBIT_NOTE: 3,
+  CREDIT_NOTE: 3,
+  RECEIPT: 4,
+  PAYMENT: 4,
+};
+
+// ── Money helpers: do all math in integer paise to avoid float drift ─────────
+const toPaise = (v) => {
+  if (v === null || v === undefined) return 0;
+  const n = Number(v.toString());
+  return Number.isFinite(n) ? Math.round(n * 100) : 0;
+};
+const fromPaise = (p) => p / 100;
+
+// Calendar day in business timezone, e.g. "2026-03-31"
+const dayKey = (d) =>
+  new Date(new Date(d).getTime() + BUSINESS_TZ_OFFSET_MIN * 60000)
+    .toISOString()
+    .slice(0, 10);
+
 const getCustomerLedger = async (customerId, opts = {}) => {
-  const { page = 1, limit = 50, sortOrder = "asc" } = opts;
+  // ── Sanitize pagination (query params often arrive as strings) ─────────────
+  const page = Math.max(1, parseInt(opts.page, 10) || 1);
+  const limit = Math.min(500, Math.max(1, parseInt(opts.limit, 10) || 50));
+  const sortOrder = opts.sortOrder === "desc" ? "desc" : "asc";
+  const debug = opts.debug === true || opts.debug === "true";
+
   const { startDate, endDate } = resolveDateRange(opts);
+  // NOTE: resolveDateRange should return endDate as end-of-day in the business
+  // timezone (e.g. 23:59:59.999 IST), otherwise records on endDate are dropped.
+
   const openingContext = await getCustomerOpeningContext(
     customerId,
     startDate,
     endDate,
   );
+  const openingPaise = toPaise(openingContext.openingBalance);
 
-  // Fetch bills (debit side — what customer owes)
+  // ── Fetch ──────────────────────────────────────────────────────────────────
   const [bills, vouchers, notes] = await Promise.all([
     prisma.bill.findMany({
       where: {
         customerId,
+        ...ACTIVE_BILL_FILTER,
         ...(openingContext.hasPreviousActivity
           ? { isOpeningBalance: false }
           : {}),
         invoiceDate: { gte: startDate, lte: endDate },
       },
-      orderBy: { invoiceDate: "asc" },
     }),
     prisma.voucher.findMany({
       where: {
         customerId,
+        ...ACTIVE_VOUCHER_FILTER,
         type: { in: ["RECEIPT", "PAYMENT"] },
         voucherDate: { gte: startDate, lte: endDate },
       },
       include: {
         allocations: {
-          include: { bill: true },
+          include: { bill: { select: { invoiceNumber: true } } },
         },
       },
-      orderBy: { voucherDate: "asc" },
     }),
     getPostedNotesForCustomer(customerId, { startDate, endDate }),
   ]);
 
-  // ── Build ledger entries ───────────────────────────────────────────────────
-
+  // ── Build entries (debit/credit stored in integer paise internally) ────────
   const entries = [];
 
-  if (
-    openingContext.hasPreviousActivity &&
-    openingContext.openingBalance !== 0
-  ) {
-    const openingBalance = openingContext.openingBalance;
-    entries.push({
-      date: startDate,
-      type: "OPENING_BALANCE",
-      referenceNumber: "B/F",
-      referenceId: null,
-      voucherId: null,
-      description: "Opening Balance — Brought Forward",
-      debit: openingBalance > 0 ? toFloat(openingBalance) : 0,
-      credit: openingBalance < 0 ? toFloat(Math.abs(openingBalance)) : 0,
-      balance: 0,
-      details: {
-        source: openingContext.openingSource,
-        openingBalance,
-      },
-    });
-  }
-
-  // Bills → DEBIT entries
-  for (const bill of bills) {
-    const h = hydrateBill(bill);
-    entries.push({
-      date: bill.invoiceDate,
-      type: bill.isOpeningBalance ? "OPENING_BALANCE" : "INVOICE",
-      referenceNumber: bill.invoiceNumber,
-      referenceId: bill.id,
-      voucherId: bill.mongoInvoiceId,
-      description: bill.isOpeningBalance
-        ? `Opening Balance — ${bill.invoiceNumber}`
-        : `Invoice ${bill.invoiceNumber}`,
-      debit: h.billAmount,
-      credit: 0,
-      balance: 0, // recalculated below
-      details: {
-        billAmount: h.billAmount,
-        allocatedAmount: h.allocatedAmount,
-        pendingAmount: h.pendingAmount,
-        status: h.status,
-        isOpeningBalance: bill.isOpeningBalance,
-      },
-    });
-  }
-
-  // Vouchers → CREDIT (RECEIPT) or DEBIT (PAYMENT/REFUND) entries
-  for (const voucher of vouchers) {
-    const amount = toFloat(voucher.totalAmount);
-    const isReceipt = voucher.type === "RECEIPT";
-
-    const allocationDetails = voucher.allocations.map((a) => ({
-      billId: a.billId,
-      invoiceNumber: a.bill?.invoiceNumber ?? "On-Account",
-      allocatedAmount: toFloat(a.allocatedAmount),
-    }));
-
-    entries.push({
-      date: voucher.voucherDate,
-      type: voucher.type,
-      referenceNumber: voucher.voucherId,
-      referenceId: voucher.id,
-      description:
-        `${isReceipt ? "Receipt" : "Payment"} ${voucher.voucherId}` +
-        (voucher.narration ? ` — ${voucher.narration}` : ""),
-      debit: isReceipt ? 0 : amount,
-      credit: isReceipt ? amount : 0,
-      balance: 0,
-      details: {
-        paymentMethod: voucher.paymentMethod,
-        bankId: voucher.bankId,
-        bankName: voucher.bankName,
-        utrNumber: voucher.utrNumber,
-        chequeNumber: voucher.chequeNumber,
-        onAccountAmount: toFloat(voucher.onAccountAmount),
-        allocations: allocationDetails,
-      },
-    });
-  }
-
-  for (const note of notes) {
-    const amount = toFloat(note.amount);
-    const increasesBalance = note.balanceEffect === "INCREASE";
-
-    entries.push({
-      date: note.noteDate,
-      type: note.noteType,
-      referenceNumber: note.noteNumber,
-      referenceId: note.id,
-      voucherId: null,
-      description:
-        `${note.noteType === "DEBIT_NOTE" ? "Debit Note" : "Credit Note"} ${note.noteNumber}` +
-        (note.invoiceNumber ? ` against ${note.invoiceNumber}` : "") +
-        (note.reason ? ` — ${note.reason}` : ""),
-      debit: increasesBalance ? amount : 0,
-      credit: increasesBalance ? 0 : amount,
-      balance: 0,
-      details: {
-        invoiceNumber: note.invoiceNumber,
-        amount,
-        noteType: note.noteType,
-        balanceEffect: note.balanceEffect,
-        narration: note.narration,
-      },
-    });
-  }
-
-  // ── Sort: date asc, then INVOICE before RECEIPT on same date ──────────────
-
-  const TYPE_ORDER = {
-    OPENING_BALANCE: 1,
-    INVOICE: 2,
-    DEBIT_NOTE: 3,
-    CREDIT_NOTE: 3,
-    RECEIPT: 4,
-    PAYMENT: 4,
-  };
-  entries.sort((a, b) => {
-    const dateDiff = new Date(a.date) - new Date(b.date);
-    if (dateDiff !== 0) return dateDiff;
-    return (TYPE_ORDER[a.type] ?? 4) - (TYPE_ORDER[b.type] ?? 4);
+  const makeEntry = (e) => ({
+    voucherId: null,
+    mongoInvoiceId: null,
+    ...e,
+    balance: 0,
   });
 
-  // ── Running balance ────────────────────────────────────────────────────────
-
-  let runningBalance = 0;
-  for (const entry of entries) {
-    runningBalance += entry.debit - entry.credit;
-    entry.balance = toFloat(runningBalance);
+  // Brought-forward row
+  const hasBF = openingContext.hasPreviousActivity && openingPaise !== 0;
+  if (hasBF) {
+    entries.push(
+      makeEntry({
+        date: startDate,
+        type: "OPENING_BALANCE",
+        referenceNumber: "B/F",
+        referenceId: null,
+        description: "Opening Balance — Brought Forward",
+        debitP: openingPaise > 0 ? openingPaise : 0,
+        creditP: openingPaise < 0 ? Math.abs(openingPaise) : 0,
+        isBroughtForward: true,
+        details: {
+          source: openingContext.openingSource,
+          openingBalance: fromPaise(openingPaise),
+        },
+      }),
+    );
+  } else if (!openingContext.hasPreviousActivity && openingPaise !== 0) {
+    // Opening balance exists but no B/F row and no previous activity:
+    // the summary would be inconsistent. Surface it instead of hiding it.
+    console.warn(
+      `[ledger] customer ${customerId}: openingBalance=${openingContext.openingBalance} ` +
+        `but hasPreviousActivity=false; treating opening as 0 in running balance.`,
+    );
   }
 
-  if (sortOrder === "desc") entries.reverse();
+  // Bills → DEBIT
+  for (const bill of bills) {
+    const h = hydrateBill(bill);
+    const amountP = toPaise(h.billAmount);
+    entries.push(
+      makeEntry({
+        date: bill.invoiceDate,
+        type: bill.isOpeningBalance ? "OPENING_BALANCE" : "INVOICE",
+        referenceNumber: bill.invoiceNumber,
+        referenceId: bill.id,
+        mongoInvoiceId: bill.mongoInvoiceId ?? null,
+        description: bill.isOpeningBalance
+          ? `Opening Balance — ${bill.invoiceNumber}`
+          : `Invoice ${bill.invoiceNumber}`,
+        debitP: amountP,
+        creditP: 0,
+        details: {
+          billAmount: fromPaise(amountP),
+          allocatedAmount: h.allocatedAmount,
+          pendingAmount: h.pendingAmount,
+          status: h.status,
+          isOpeningBalance: Boolean(bill.isOpeningBalance),
+        },
+      }),
+    );
+  }
 
-  // ── Summary (on full dataset before pagination) ────────────────────────────
+  // Vouchers → CREDIT (RECEIPT) / DEBIT (PAYMENT)
+  for (const voucher of vouchers) {
+    const amountP = toPaise(voucher.totalAmount);
+    const isReceipt = voucher.type === "RECEIPT";
 
-  const totalDebit = entries.reduce((s, e) => s + e.debit, 0);
-  const totalCredit = entries.reduce((s, e) => s + e.credit, 0);
-  const closingBalance = toFloat(totalDebit - totalCredit);
+    entries.push(
+      makeEntry({
+        date: voucher.voucherDate,
+        type: voucher.type,
+        referenceNumber: voucher.voucherId,
+        referenceId: voucher.id,
+        voucherId: voucher.voucherId ?? null,
+        description:
+          `${isReceipt ? "Receipt" : "Payment"} ${voucher.voucherId}` +
+          (voucher.narration ? ` — ${voucher.narration}` : ""),
+        debitP: isReceipt ? 0 : amountP,
+        creditP: isReceipt ? amountP : 0,
+        details: {
+          paymentMethod: voucher.paymentMethod,
+          bankId: voucher.bankId,
+          bankName: voucher.bankName,
+          utrNumber: voucher.utrNumber,
+          chequeNumber: voucher.chequeNumber,
+          onAccountAmount: toFloat(voucher.onAccountAmount),
+          allocations: voucher.allocations.map((a) => ({
+            billId: a.billId,
+            invoiceNumber: a.bill?.invoiceNumber ?? "On-Account",
+            allocatedAmount: toFloat(a.allocatedAmount),
+          })),
+        },
+      }),
+    );
+  }
 
+  // Debit / Credit notes
+  for (const note of notes) {
+    const amountP = toPaise(note.amount);
+    const increasesBalance = note.balanceEffect === "INCREASE";
+
+    entries.push(
+      makeEntry({
+        date: note.noteDate,
+        type: note.noteType,
+        referenceNumber: note.noteNumber,
+        referenceId: note.id,
+        description:
+          `${note.noteType === "DEBIT_NOTE" ? "Debit Note" : "Credit Note"} ${note.noteNumber}` +
+          (note.invoiceNumber ? ` against ${note.invoiceNumber}` : "") +
+          (note.reason ? ` — ${note.reason}` : ""),
+        debitP: increasesBalance ? amountP : 0,
+        creditP: increasesBalance ? 0 : amountP,
+        details: {
+          invoiceNumber: note.invoiceNumber,
+          amount: fromPaise(amountP),
+          noteType: note.noteType,
+          balanceEffect: note.balanceEffect,
+          narration: note.narration,
+        },
+      }),
+    );
+  }
+
+  // ── Sort: calendar day → type order → timestamp → reference (deterministic) ─
+  entries.sort((a, b) => {
+    // B/F row always first
+    if (a.isBroughtForward !== b.isBroughtForward) return a.isBroughtForward ? -1 : 1;
+
+    const dk = dayKey(a.date).localeCompare(dayKey(b.date));
+    if (dk !== 0) return dk;
+
+    const t = (TYPE_ORDER[a.type] ?? 4) - (TYPE_ORDER[b.type] ?? 4);
+    if (t !== 0) return t;
+
+    const ts = new Date(a.date) - new Date(b.date);
+    if (ts !== 0) return ts;
+
+    return String(a.referenceNumber ?? "").localeCompare(String(b.referenceNumber ?? ""));
+  });
+
+  // ── Running balance (integer paise) ────────────────────────────────────────
+  let runningP = 0;
+  let periodDebitP = 0; // excludes the B/F row
+  let periodCreditP = 0;
+
+  for (const e of entries) {
+    runningP += e.debitP - e.creditP;
+    e.balance = fromPaise(runningP);
+
+    if (!e.isBroughtForward) {
+      periodDebitP += e.debitP;
+      periodCreditP += e.creditP;
+    }
+  }
+
+  const closingP = runningP; // single source of truth: last running balance
+  const bfP = hasBF ? openingPaise : 0;
+
+  // Sanity check: opening + period debit − period credit must equal closing
+  if (bfP + periodDebitP - periodCreditP !== closingP) {
+    console.error(
+      `[ledger] customer ${customerId}: totals mismatch`,
+      { bfP, periodDebitP, periodCreditP, closingP },
+    );
+  }
+
+  // ── Summary (full dataset, before pagination) ──────────────────────────────
   const summary = {
-    openingBalance: toFloat(openingContext.openingBalance),
-    openingBalanceType: getBalanceType(openingContext.openingBalance),
+    openingBalance: fromPaise(bfP),
+    openingBalanceType: getBalanceType(fromPaise(bfP)),
     openingBalanceSource: openingContext.openingSource,
-    totalDebit: toFloat(totalDebit),
-    totalCredit: toFloat(totalCredit),
-    closingBalance,
-    balanceType: getBalanceType(closingBalance),
+    // Period totals EXCLUDE the B/F row, so: opening + totalDebit − totalCredit = closing
+    totalDebit: fromPaise(periodDebitP),
+    totalCredit: fromPaise(periodCreditP),
+    closingBalance: fromPaise(closingP),
+    balanceType: getBalanceType(fromPaise(closingP)),
     totalEntries: entries.length,
     dateRange: { startDate, endDate },
   };
 
-  // ── Paginate ───────────────────────────────────────────────────────────────
+  // ── Optional debug breakdown: pass { debug: true } ─────────────────────────
+  let debugInfo;
+  // console.log("Debug mode enabled for getCustomerLedger", debug);
+  if (debug) {
+    const byType = {};
+    const seen = new Set();
+    const duplicates = [];
+    for (const e of entries) {
+      const b = (byType[e.type] ??= { count: 0, debit: 0, credit: 0 });
+      b.count++;
+      b.debit += e.debitP;
+      b.credit += e.creditP;
 
+      const k = `${e.type}:${e.referenceId}`;
+      if (e.referenceId && seen.has(k)) duplicates.push(k);
+      seen.add(k);
+    }
+    for (const b of Object.values(byType)) {
+      b.debit = fromPaise(b.debit);
+      b.credit = fromPaise(b.credit);
+    }
+    debugInfo = {
+      byType,
+      duplicates,
+      openingContext,
+      counts: { bills: bills.length, vouchers: vouchers.length, notes: notes.length },
+    };
+  }
+
+  // ── Output shape: expose debit/credit in rupees, hide internal fields ──────
+  let output = entries.map(({ debitP, creditP, isBroughtForward, ...rest }) => ({
+    ...rest,
+    debit: fromPaise(debitP),
+    credit: fromPaise(creditP),
+  }));
+
+  if (sortOrder === "desc") output.reverse();
+
+  // ── Paginate ───────────────────────────────────────────────────────────────
   const skip = (page - 1) * limit;
-  const paginatedEntries = entries.slice(skip, skip + limit);
+  const paginatedEntries = output.slice(skip, skip + limit);
 
   return {
     summary,
@@ -402,11 +516,13 @@ const getCustomerLedger = async (customerId, opts = {}) => {
     pagination: {
       page,
       limit,
-      total: entries.length,
-      totalPages: Math.ceil(entries.length / limit),
+      total: output.length,
+      totalPages: Math.ceil(output.length / limit),
     },
+    ...(debug ? { debug: debugInfo } : {}),
   };
 };
+
 
 // ── 2. Outstanding Bills Report ────────────────────────────────────────────────
 
