@@ -148,6 +148,8 @@ const ledgerRoutes = require("./routes/ledger.routes");
 app.use("/reports", CheckAuth, ledgerRoutes);
 const creditorRoutes = require("./routes/creditor.routes.js");
 app.use("/suppliers", CheckAuth, creditorRoutes);
+const purchaseInvoiceRoutes = require("./routes/purchaseInvoice.routes.js");
+app.use("/purchase-invoices", CheckAuth, purchaseInvoiceRoutes);
 
 // Connect to MongoDB database
 connectDatabase();

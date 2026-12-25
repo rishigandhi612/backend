@@ -328,7 +328,7 @@ model PurchaseInvoice {
 model PurchaseInvoiceItem {
   id                String   @id @default(uuid())
   purchaseInvoiceId String
-  productId         String // Mongo product id, same as Inventory.productId
+  productId         String? // Optional for historical invoices imported before product assignment
   name              String
   hsnCode           String?
   width             Float?
