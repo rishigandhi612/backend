@@ -100,7 +100,10 @@ model OpeningBalance {
 model Voucher {
   id                 String              @id @default(uuid())
   voucherId          String              @unique
-  customerId         String
+  customerId         String?
+   supplierId          String?
+  supplier            Supplier?            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  purchaseAllocations PurchaseAllocation[]  
   type               VoucherType
   totalAmount        Decimal             @db.Decimal(12, 2)
   onAccountAmount    Decimal             @default(0) @db.Decimal(12, 2)
@@ -131,6 +134,7 @@ model Voucher {
   @@index([financialYear])
   @@index([customerId, onAccountAmount])
   @@map("vouchers")
+  @@index([supplierId])
 }
 
 model VoucherEntry {
@@ -269,6 +273,7 @@ model Supplier {
   updatedAt    DateTime @updatedAt
 
   purchaseInvoices PurchaseInvoice[]
+  vouchers Voucher[]
 
   @@index([name])
   @@index([isActive])
@@ -316,6 +321,8 @@ model PurchaseInvoice {
   items     PurchaseInvoiceItem[]
   inventory Inventory[]
 
+  allocations PurchaseAllocation[]
+
   @@unique([supplierId, invoiceNumber]) // same number can repeat across suppliers
   @@index([supplierId])
   @@index([financialYear])
@@ -324,7 +331,19 @@ model PurchaseInvoice {
   @@index([paymentStatus])
   @@map("purchase_invoices")
 }
+model PurchaseAllocation {
+  id                String          @id @default(uuid())
+  voucherId         String
+  purchaseInvoiceId String
+  allocatedAmount   Decimal         @db.Decimal(12, 2)
+  createdAt         DateTime        @default(now())
+  voucher           Voucher         @relation(fields: [voucherId], references: [id], onDelete: Cascade)
+  purchaseInvoice   PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Restrict)
 
+  @@unique([voucherId, purchaseInvoiceId])
+  @@index([purchaseInvoiceId])
+  @@map("purchase_allocations")
+}
 model PurchaseInvoiceItem {
   id                String   @id @default(uuid())
   purchaseInvoiceId String
@@ -349,6 +368,7 @@ enum LedgerAccountType {
   ACCOUNTS_RECEIVABLE
   BANK_CASH
   SALES
+  ACCOUNTS_PAYABLE
 }
 
 enum VoucherType {
