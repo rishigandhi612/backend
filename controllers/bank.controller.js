@@ -138,10 +138,14 @@ const getTransactionsByBank = async (req, res, next) => {
       ]);
 
     if (search) {
+      const match = { contains: search, mode: "insensitive" };
       where.OR = [
-        { transactionId: { contains: search, mode: "insensitive" } },
-        { reference: { contains: search, mode: "insensitive" } },
-        { bankName: { contains: search, mode: "insensitive" } },
+        { voucherId: match },
+        { reference: match },
+        { utrNumber: match },
+        { chequeNumber: match },
+        { narration: match },
+        { supplier: { is: { name: match } } },
       ];
     }
 
@@ -150,7 +154,11 @@ const getTransactionsByBank = async (req, res, next) => {
         where,
         skip,
         take: parseInt(limit),
-        include: { allocations: { include: { bill: true } } },
+        include: {
+          allocations: { include: { bill: true } },
+          supplier: { select: { id: true, name: true, gstin: true } },
+          purchaseAllocations: { include: { purchaseInvoice: true } },
+        },
         orderBy: { [sortBy]: sortDir === "asc" ? "asc" : "desc" },
       }),
       prisma.voucher.count({ where }),
@@ -168,46 +176,50 @@ const getTransactionsByBank = async (req, res, next) => {
       m[c._id.toString()] = c;
       return m;
     }, {});
+    const toNum = (v) => (v === null || v === undefined ? null : Number(v));
 
-    const enrichedTransactions = transactions.map((t) => ({
-      ...t,
-      customer: t.customerId
-        ? { id: t.customerId, name: customerMap[t.customerId]?.name || null }
-        : null,
-      allocations: (t.allocations || []).map((a) => {
-        const bill = a.bill || null;
-        const toNum = (v) => {
-          if (v === null || v === undefined) return null;
-          try {
-            return parseFloat(v.toString());
-          } catch (e) {
-            return Number(v);
-          }
-        };
+    const enrichedTransactions = transactions.map(
+      ({ purchaseAllocations, supplier, ...t }) => {
+        const customer = t.customerId
+          ? { id: t.customerId, name: customerMap[t.customerId]?.name || null }
+          : null;
 
-        const totalAmount = bill ? toNum(bill.billAmount) : null;
-        const allocated = toNum(a.allocatedAmount);
-        const pendingAmount =
-          bill && totalAmount !== null
-            ? Math.round((totalAmount - toNum(bill.allocatedAmount)) * 100) /
-              100
-            : null;
+        const salesRows = t.allocations.map(({ bill, ...a }) => {
+          const totalAmount = bill ? toNum(bill.billAmount) : null;
+          return {
+            ...a,
+            allocatedAmount: toNum(a.allocatedAmount),
+            totalAmount,
+            pendingAmount: bill
+              ? Math.round((totalAmount - toNum(bill.allocatedAmount)) * 100) /
+                100
+              : null,
+            bill: bill
+              ? { id: bill.mongoInvoiceId, invoiceNumber: bill.invoiceNumber }
+              : null,
+          };
+        });
+
+        const purchaseRows = purchaseAllocations.map(
+          ({ purchaseInvoice: inv, ...a }) => ({
+            ...a,
+            allocatedAmount: toNum(a.allocatedAmount),
+            totalAmount: toNum(inv.grandTotal),
+            pendingAmount: toNum(inv.pendingAmount),
+            bill: { id: inv.id, invoiceNumber: inv.invoiceNumber },
+          }),
+        );
 
         return {
-          ...a,
-          allocatedAmount: allocated,
-          totalAmount,
-          pendingAmount,
-          bill: bill
-            ? {
-                id: bill.mongoInvoiceId,
-
-                invoiceNumber: bill.invoiceNumber,
-              }
-            : null,
+          ...t,
+          customer,
+          supplier,
+          partyType: supplier ? "SUPPLIER" : "CUSTOMER",
+          party: supplier || customer,
+          allocations: [...salesRows, ...purchaseRows],
         };
-      }),
-    }));
+      },
+    );
 
     res.status(200).json({
       success: true,
