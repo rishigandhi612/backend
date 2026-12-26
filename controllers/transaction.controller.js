@@ -8,6 +8,8 @@ const {
   getInvoiceDetails,
   validateInvoice,
 } = require("../services/invoice.service");
+const { Prisma } = require("@prisma/client");
+const D = (v) => new Prisma.Decimal(v || 0).toDecimalPlaces(2);
 
 /**
  * Generate unique transaction ID
@@ -199,7 +201,11 @@ exports.createTransaction = async (req, res) => {
       remarks,
       createdBy,
     } = req.body;
-
+    if (req.body.voucherType === "PAYMENT") {
+      return req.body.supplierId
+        ? exports.createSupplierPayment(req, res)
+        : createCustomerRefund(req, res);
+    }
     if (!customerId || !bankId || !transactionType || !totalAmount) {
       throw new Error("Missing required fields");
     }
@@ -218,7 +224,10 @@ exports.createTransaction = async (req, res) => {
 
     const normalizedAllocations = normalizeAllocations(allocations);
 
-    if (transactionType === "AGAINST_REF" && normalizedAllocations.length === 0) {
+    if (
+      transactionType === "AGAINST_REF" &&
+      normalizedAllocations.length === 0
+    ) {
       throw new Error("Allocations required for AGAINST_REF transaction type");
     }
 
@@ -366,6 +375,145 @@ exports.createTransaction = async (req, res) => {
       message: "Failed to create transaction",
       error: error.message,
     });
+  }
+};
+
+// April–March, calculated in IST
+const getFinancialYear = (date) => {
+  const d = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
+  const y = d.getUTCMonth() >= 3 ? d.getUTCFullYear() : d.getUTCFullYear() - 1;
+  return `${y}-${String(y + 1).slice(-2)}`;
+};
+exports.createSupplierPayment = async (req, res) => {
+  try {
+    const {
+      supplierId,
+      totalAmount,
+      paymentMethod,
+      voucherDate,
+      bankId,
+      bankName,
+      chequeNumber,
+      chequeDate,
+      utrNumber,
+      upiRef,
+      narration,
+      createdBy,
+      allocations = [], // [{ purchaseInvoiceId, amount }]
+    } = req.body;
+
+    const total = D(totalAmount);
+    if (!supplierId || !paymentMethod || total.lte(0)) {
+      throw new Error(
+        "supplierId, paymentMethod and a positive totalAmount are required",
+      );
+    }
+    if (paymentMethod !== "CASH" && !bankId)
+      throw new Error("bankId is required");
+
+    const ids = allocations.map((a) => a.purchaseInvoiceId);
+    if (new Set(ids).size !== ids.length)
+      throw new Error("Same invoice allocated twice");
+    if (allocations.some((a) => D(a.amount).lte(0))) {
+      throw new Error("Allocation amounts must be positive");
+    }
+
+    const allocated = allocations.reduce(
+      (sum, a) => sum.plus(D(a.amount)),
+      D(0),
+    );
+    if (allocated.gt(total))
+      throw new Error("Allocations exceed payment amount");
+
+    const date = voucherDate ? new Date(voucherDate) : new Date();
+
+    const voucher = await prisma.$transaction(async (tx) => {
+      for (const a of allocations) {
+        const amount = D(a.amount);
+
+        // Check and update in one step, so two payments can't overpay a bill
+        const { count } = await tx.purchaseInvoice.updateMany({
+          where: {
+            id: a.purchaseInvoiceId,
+            supplierId,
+            receiptStatus: { not: "CANCELLED" },
+            pendingAmount: { gte: amount },
+          },
+          data: {
+            paidAmount: { increment: amount },
+            pendingAmount: { decrement: amount },
+          },
+        });
+        if (count !== 1) {
+          throw new Error(
+            `Invalid invoice or amount exceeds pending: ${a.purchaseInvoiceId}`,
+          );
+        }
+
+        const inv = await tx.purchaseInvoice.findUnique({
+          where: { id: a.purchaseInvoiceId },
+        });
+        await tx.purchaseInvoice.update({
+          where: { id: inv.id },
+          data: {
+            paymentStatus: inv.pendingAmount.lte(0) ? "PAID" : "PARTIAL",
+          },
+        });
+      }
+
+      const payable = await tx.ledgerAccount.findUniqueOrThrow({
+        where: { code: "AP" },
+      });
+      const source = await tx.ledgerAccount.findUniqueOrThrow({
+        where: { code: paymentMethod === "CASH" ? "CASH" : "BANK" },
+      });
+
+      return tx.voucher.create({
+        data: {
+          voucherId: await generateVoucherId(tx, "PAYMENT"), // your number generator
+          type: "PAYMENT",
+          supplierId,
+          totalAmount: total,
+          onAccountAmount: total.minus(allocated), // advance / on account
+          paymentMethod,
+          bankId,
+          bankName,
+          chequeNumber,
+          chequeDate: chequeDate ? new Date(chequeDate) : null,
+          utrNumber,
+          upiRef,
+          narration,
+          createdBy,
+          voucherDate: date,
+          financialYear: getFinancialYear(date),
+          purchaseAllocations: {
+            create: allocations.map((a) => ({
+              purchaseInvoiceId: a.purchaseInvoiceId,
+              allocatedAmount: D(a.amount),
+            })),
+          },
+          entries: {
+            create: [
+              {
+                ledgerAccountId: payable.id,
+                entryType: "DEBIT",
+                amount: total,
+              },
+              {
+                ledgerAccountId: source.id,
+                entryType: "CREDIT",
+                amount: total,
+              },
+            ],
+          },
+        },
+        include: { purchaseAllocations: true, entries: true },
+      });
+    });
+
+    res.status(201).json({ success: true, data: voucher });
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message });
   }
 };
 /**
@@ -631,7 +779,8 @@ exports.updateTransaction = async (req, res) => {
 
       const updateData = {};
       if (totalAmount !== undefined) updateData.totalAmount = parsedTotalAmount;
-      if (parsedTransactionDate) updateData.transactionDate = parsedTransactionDate;
+      if (parsedTransactionDate)
+        updateData.transactionDate = parsedTransactionDate;
       if (paymentMethod) updateData.paymentMethod = paymentMethod;
       if (paymentStatus) updateData.paymentStatus = paymentStatus;
       if (reference !== undefined) updateData.reference = reference;
@@ -972,5 +1121,75 @@ exports.getTransactionSummary = async (req, res) => {
     });
   }
 };
+const generateVoucherId = async (tx, type) => {
+  const prefix = `${type === "PAYMENT" ? "PMT" : "RCT"}-${new Date().getFullYear()}-`;
+  const last = await tx.voucher.findFirst({
+    where: { voucherId: { startsWith: prefix } },
+    orderBy: { createdAt: "desc" },
+  });
+  const next = last ? Number(last.voucherId.slice(prefix.length)) + 1 : 1;
+  return prefix + String(next).padStart(4, "0");
+};
 
+const createCustomerRefund = async (req, res) => {
+  try {
+    const b = req.body;
+    const total = D(b.totalAmount);
+    if (!b.customerId || !b.paymentMethod || total.lte(0)) {
+      throw new Error(
+        "customerId, paymentMethod and a positive totalAmount are required",
+      );
+    }
+    const date = b.transactionDate ? new Date(b.transactionDate) : new Date();
+
+    const voucher = await prisma.$transaction(async (tx) => {
+      const receivable = await getAccount(
+        tx,
+        "AR",
+        "Accounts Receivable",
+        "ACCOUNTS_RECEIVABLE",
+      );
+
+      const source =
+        b.paymentMethod === "CASH"
+          ? await getAccount(tx, "CASH", "Cash", "BANK_CASH")
+          : await getAccount(tx, "BANK", "Bank", "BANK_CASH");
+
+      return tx.voucher.create({
+        data: {
+          voucherId: await generateVoucherId(tx, "PAYMENT"),
+          type: "PAYMENT",
+          customerId: b.customerId,
+          totalAmount: total,
+          paymentMethod: b.paymentMethod,
+          bankId: b.bankId,
+          utrNumber: b.reference,
+          narration: b.remarks,
+          createdBy: b.createdBy,
+          voucherDate: date,
+          financialYear: getFinancialYear(date),
+          entries: {
+            create: [
+              {
+                ledgerAccountId: receivable.id,
+                entryType: "DEBIT",
+                amount: total,
+              },
+              {
+                ledgerAccountId: source.id,
+                entryType: "CREDIT",
+                amount: total,
+              },
+            ],
+          },
+        },
+        include: { entries: true },
+      });
+    });
+
+    res.status(201).json({ success: true, data: voucher });
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
 module.exports = exports;
